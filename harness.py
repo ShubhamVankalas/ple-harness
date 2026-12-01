@@ -44,6 +44,7 @@ import taskbridge
 import localtools
 
 REVIEW_ROUNDS = int(os.environ.get("REVIEW_ROUNDS", "2"))
+AUDIT_LENS = os.environ.get("AUDIT_LENS", "1") != "0"  # each check round takes a different focus
 # a review starts only if this many minutes remain
 REVIEW_MIN_LEFT_MIN = float(os.environ.get("REVIEW_MIN_LEFT_MIN", "20"))
 KEEP_IMAGES = int(os.environ.get("KEEP_IMAGES", "6"))
@@ -108,6 +109,9 @@ the objective (e.g. lower cost or length) while re-running the checker after eve
 blocks, callouts, schedules and dimensions. Never guess a value that a drawing shows.
 - Compute with code (python3 in the container), keep units explicit and convert carefully; sanity-check magnitudes \
 against typical values and against the inputs.
+- Follow the governing procedure's conventions for rounding, sign, significant figures and interpolation. The time \
+or load at which sampled data cross a limit lies between the two bracketing samples: interpolate, then round as the \
+procedure says. Recompute differences and ratios from the raw data, not from already rounded values.
 - In reports and memos, state the key numbers (with units) and the decision or verdict plainly, with the governing \
 check; graders look for load-bearing numbers and conclusions. Follow any requested addressee, date, format, and file \
 name exactly.
@@ -147,7 +151,10 @@ holds no ...; therefore ... is undetermined / unverified / remains open".
   5. Follow each finding to its consequences: what else was derived from the invalid premise, which other work, \
 document, date or already-issued result is affected, whether the error is conservative or non-conservative, what \
 happens downstream or in the other operating condition. One sentence per consequence. Stopping at the observation \
-earns nothing.
+earns nothing. Interpret, do not only report: say what the pattern of evidence shows about the cause and what \
+it rules out (an offset of the same size on every path points to a shared cause, not to one path), and what stays \
+unestablished. A failed, undetermined or unreviewed result establishes, validates or closes nothing downstream: test \
+every "established / validated / closed / acceptable" in your document against your own findings.
   6. Show both values when documents disagree ("X cites revision dated A; the revision block shows B"). \
 "There is a discrepancy" earns nothing.
   7. Restraint. Add no margin, contingency, escalation, wider rework scope or reversal of an earlier outcome unless \
@@ -271,6 +278,29 @@ its output), and the exact fix. Do not report cosmetic points, and do not report
 tool output, lines in [[double brackets]], [style] prefixes and " | " separators are extraction annotations, not \
 file text. Number the defects 1., 2., ... and write nothing else: no account of what you checked and found correct. \
 If you verified the work and found no defects, answer exactly NO_ISSUES."""
+
+AUDIT_LENSES = (
+    """FOCUS OF THIS CHECK: THE RECORD. Spend most of your budget on steps 1, 2, 3, 5, 6 and 10: open the files as \
+their consumer, re-derive the numbers from the governing inputs, test that each source applies, and search for what \
+the procedure requires and nobody showed. Cover the other steps briefly.""",
+    """FOCUS OF THIS CHECK: THE REASONING. Files, formats and source look-ups were covered by an earlier check. Read \
+the deliverable as the requester, then as a hostile literal reader, and spend most of your budget on:
+a. Internal consistency. List every statement that something is established, validated, confirmed, closed, \
+satisfied, approved or acceptable, and test each against the document's own findings and against the governing \
+procedure's rule for accepting or closing it. A failed, undetermined or unreviewed result cannot establish or close \
+anything downstream.
+b. Inference. For each cause, explanation or "this shows" in the deliverable, go back to the raw data: is the \
+effect the same size on every path or item (then the cause is shared, and something specific to one path cannot be \
+its sole source) or confined to one? Which explanation does the evidence rule out? Does agreement on a difference \
+or ratio say anything about absolute accuracy? Report each conclusion the data do not support, with the one they do.
+c. Recompute every comparison (differences, ratios, crossing times, margins, limits, largest or smallest passing \
+value) from the raw input data with the convention the governing procedure prescribes for interpolation, rounding, \
+sign and significant figures; a limit crossing in sampled data lies between the bracketing samples.
+d. Direction and reach. For each error, bias or nonconformance: is it stated whether it is conservative or \
+non-conservative, which other results inherit it (already issued and planned), who alone may act on it, and what \
+remains unestablished?
+e. Steps 7, 8 and 9 in full.""",
+)
 
 REL_RE = re.compile(r"`((?:\.?/)?[\w@+-][\w./@+-]*\.[A-Za-z0-9]{1,5})`")
 serve.SUMMARY_PROMPT += (
@@ -1119,8 +1149,9 @@ class EngineerAgent(Agent):
       earlier = ("\n\nAN EARLIER CHECK ALREADY RAISED THE POINTS BELOW, and the colleague has responded to them in"
                  " the files and the summary above. Do not repeat a point unless you verify on the current files"
                  " that it still stands:\n" + localtools.clip("\n---\n".join(self.past_findings), 8000))
+    lens = AUDIT_LENSES[(max(self.reviews, 1) - 1) % len(AUDIT_LENSES)] if AUDIT_LENS else ""
     brief = (
-        "THE TASK:\n" + self.session.instruction
+        (lens + "\n\n" if lens else "") + "THE TASK:\n" + self.session.instruction
         + "\n\nTHE COLLEAGUE'S SUMMARY:\n" + (summary or "(none)")
         + "\n\nHARNESS MEASUREMENTS OF THE DELIVERED FILES (measurements, not defects):\n"
         + (localtools.clip(self.measured, 12000) or "(none)")
@@ -1298,10 +1329,14 @@ class EngineerAgent(Agent):
       if note:
         await self.session.log(f"pre-issue note: {note[:600]}")
         return note
-    if self.reviews >= REVIEW_ROUNDS:
-      return None
-    self.reviews += 1
-    defects = await self.review(summary)
+    defects = None
+    while not defects:
+      if self.reviews >= REVIEW_ROUNDS or self.minutes_left() < REVIEW_MIN_LEFT_MIN:
+        return None
+      self.reviews += 1
+      defects = await self.review(summary)
+      if not AUDIT_LENS:  # with one focus for every round, a clean check ends the review
+        break
     if not defects:
       return None
     return ("An independent senior engineer checked your deliverables against the input files and the task, with"
