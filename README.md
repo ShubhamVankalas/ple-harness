@@ -102,7 +102,7 @@ long call counts trigger short, specific advice appended to the tool result.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `REVIEW_ROUNDS` | 2 | independent-check rounds |
+| `REVIEW_ROUNDS` | 2 | independent-check rounds (round 1 checks the record, round 2 the reasoning) |
 | `AUDIT_STEPS` | 45 | tool calls per check |
 | `AUDIT_SHARE` | 0.3 | share of remaining time one check may use (max 45 min) |
 | `REVIEW_MIN_LEFT_MIN` | 20 | no check starts with less time left |
