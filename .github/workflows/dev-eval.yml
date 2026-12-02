@@ -1,0 +1,85 @@
+name: dev-eval
+on:
+  push:
+    branches: [dev-eval]
+    paths: [dev/queue.json]
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: dev-eval
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.q.outputs.tasks }}
+      batch: ${{ steps.q.outputs.batch }}
+      ref: ${{ steps.q.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: q
+        run: |
+          echo "tasks=$(jq -c .tasks dev/queue.json)" >> $GITHUB_OUTPUT
+          echo "batch=$(jq -r .batch dev/queue.json)" >> $GITHUB_OUTPUT
+          echo "ref=$(jq -r .ref dev/queue.json)" >> $GITHUB_OUTPUT
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    env:
+      TASK: ${{ matrix.task }}
+      BATCH: ${{ needs.plan.outputs.batch }}
+      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v4
+        with: {path: tools}
+      - uses: actions/checkout@v4
+        with: {ref: "${{ needs.plan.outputs.ref }}", path: entry}
+      - uses: actions/checkout@v4
+        with: {repository: google-research/ple, path: ple}
+      - uses: astral-sh/setup-uv@v6
+      - name: Task (100-minute agent budget)
+        run: |
+          uvx --from huggingface_hub hf download google/physical-engineerings-last-exam --repo-type dataset \
+            --include "tasks/$TASK/*" --local-dir ds
+          python3 - <<'PY'
+          import os, re
+          p = f"ds/tasks/{os.environ['TASK']}/task.toml"; s = open(p).read()
+          s = re.sub(r"(\[agent\][^\[]*?timeout_sec\s*=\s*)[0-9.]+", r"\g<1>6000", s, flags=re.S)
+          open(p, "w").write(s)
+          PY
+      - name: Relay to the free model endpoint
+        run: |
+          python3 -m pip install -q httpx
+          RELAY_LOCAL_KEY=local SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt nohup python3 -u tools/dev/relay.py 8090 \
+            --upstream https://integrate.api.nvidia.com/v1 --key-env NVIDIA_API_KEY --rpm 12 --log relay.jsonl > relay.log 2>&1 &
+          sleep 3
+      - name: Run
+        run: |
+          sed -i 's#^model_api:.*#model_api: openai-compatible/nvidia/nemotron-3.5-super-vl-120b-a12b#; s#^model_base_url:.*#model_base_url: https://llm.example.org/v1#' entry/submission.yaml
+          printf 'MODEL_API_KEY=local\nJUDGE_BASE_URL=http://172.17.0.1:8090/v1\nJUDGE_API_KEY=local\nJUDGE_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b\nHF_TOKEN=%s\n' "$HF_TOKEN" > run.env
+          cd ple && uv tool install -q harbor==0.20.0 --with websockets && uv sync -q
+          uv run python eval/run.py ../entry --trials 1 --env-file ../run.env --model-base-url http://172.17.0.1:8090/v1 \
+            --tasks-dir ../ds/tasks --tasks "$TASK" --no-export --out ../out > ../run.log 2>&1 || true
+          tail -20 ../run.log
+      - name: Store result (scores in clear, full run encrypted)
+        if: always()
+        run: |
+          python3 tools/dev/summarize.py out "$TASK" || echo '{}' > "$TASK.json"
+          cp run.log relay.log out/ 2>/dev/null || true
+          tar czf - out | openssl enc -aes-256-cbc -pbkdf2 -pass env:HF_TOKEN -out "$TASK.tgz.enc"
+          git config --global user.name "Shubham Vankalas"; git config --global user.email "ShubhamVankalas@users.noreply.github.com"
+          git clone -q --depth 1 -b dev-results "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" res 2>/dev/null \
+            || { git init -q res && git -C res checkout -q -b dev-results && git -C res remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"; }
+          mkdir -p "res/$BATCH" && cp "$TASK.json" "$TASK.tgz.enc" "res/$BATCH/"
+          cd res && git add -A && git commit -qm "$BATCH $TASK"
+          for i in 1 2 3 4 5; do git pull -q --rebase origin dev-results 2>/dev/null; git push -q origin HEAD:dev-results && break; sleep $((i*7)); done
